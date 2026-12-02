@@ -197,7 +197,7 @@ def release_upload(item_id, title, zpath):
     tag = f"item-{item_id}"
     st, rel = gh("POST", f"/repos/{REPO}/releases",
                  {"tag_name": tag, "name": f"{title} ({item_id})"})
-    if st == 409:
+    if st == 409 or (st == 422 and "already_exists" in str(rel)):
         st, rel = gh("GET", f"/repos/{REPO}/releases/tags/{tag}")
     if st != 201 and st != 200:
         raise RuntimeError(f"release create failed: {st} {str(rel)[:200]}")
