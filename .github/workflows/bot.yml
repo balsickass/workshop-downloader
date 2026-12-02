@@ -25,6 +25,7 @@ permissions:
 env:
   TG_REPO: balsickass/workshop-downloader
   BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   TG_API_ID: ${{ secrets.TG_API_ID }}
   TG_API_HASH: ${{ secrets.TG_API_HASH }}
 
@@ -46,16 +47,21 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/tba-install
-          key: tba-${{ env.IMG }}-v1
-          restore-keys: tba-${{ env.IMG }}-
+          key: tba-v1
+          restore-keys: |
+            tba-v1-
+            tba-
 
       - name: health-check bot-api server
         id: tba_health
         run: |
-          if [ -x "$HOME/tba-install/bin/telegram-bot-api" ] && "$HOME/tba-install/bin/telegram-bot-api" --help >/dev/null 2>&1; then
+          BIN="$HOME/tba-install/bin/telegram-bot-api"
+          if [ -x "$BIN" ] && ! ldd "$BIN" 2>/dev/null | grep -q "not found"; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "health: binary present, all shared libs resolve"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "health: missing or broken binary"
           fi
 
       - name: build telegram-bot-api
@@ -73,7 +79,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/tba-install
-          key: tba-${{ env.IMG }}-v1-${{ github.run_id }}
+          key: tba-v1-${{ github.run_id }}
 
       # ===== steamcmd =====
       - name: prepare steamcmd dirs
