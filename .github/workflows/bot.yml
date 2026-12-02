@@ -1,0 +1,156 @@
+name: workshop-bot
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'poll = normal bot loop; smoke = one-shot pipeline test'
+        type: choice
+        options: [poll, smoke]
+        default: poll
+      item_id:
+        description: 'workshop file id for smoke'
+        type: string
+        default: '105982362'
+
+concurrency:
+  group: workshop-bot-${{ github.event_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  TG_REPO: balsickass/workshop-downloader
+  BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+  TG_API_ID: ${{ secrets.TG_API_ID }}
+  TG_API_HASH: ${{ secrets.TG_API_HASH }}
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    # scheduled polls only after the token lands and BOT_ENABLED is set
+    if: github.event_name == 'workflow_dispatch' || vars.BOT_ENABLED == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: runner image id (cache key)
+        run: echo "IMG=${ImageOS:-ubuntu}-${ImageVersion:-0}" >> "$GITHUB_ENV"
+
+      # ===== local Bot API server: the50MB -> 2000MB bypass =====
+      - name: restore bot-api server cache
+        id: tba_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/tba-install
+          key: tba-${{ env.IMG }}-v1
+          restore-keys: tba-${{ env.IMG }}-
+
+      - name: health-check bot-api server
+        id: tba_health
+        run: |
+          if [ -x "$HOME/tba-install/bin/telegram-bot-api" ] && "$HOME/tba-install/bin/telegram-bot-api" --help >/dev/null 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: build telegram-bot-api
+        if: steps.tba_health.outputs.ok != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake libssl-dev zlib1g-dev gperf
+          git clone --recursive --depth 1 https://github.com/tdlib/telegram-bot-api.git "$HOME/tba-src"
+          cmake -S "$HOME/tba-src" -B "$HOME/tba-src/build" -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$HOME/tba-install"
+          cmake --build "$HOME/tba-src/build" --target install -j "$(nproc)"
+
+      - name: save bot-api server cache
+        if: steps.tba_health.outputs.ok != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/tba-install
+          key: tba-${{ env.IMG }}-v1-${{ github.run_id }}
+
+      # ===== steamcmd =====
+      - name: prepare steamcmd dirs
+        run: mkdir -p "$HOME/steamcmd" "$HOME/.steam" "$HOME/Steam"
+
+      - name: restore steamcmd cache
+        id: steam_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/steamcmd
+            ~/.steam
+            ~/Steam
+          key: steamcmd-v3
+
+      - name: setup steamcmd
+        if: steps.steam_restore.outputs.cache-hit != 'true'
+        run: |
+          cd "$HOME/steamcmd"
+          curl -fsSL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | tar xz
+          ./steamcmd.sh +quit || true
+
+      - name: save steamcmd cache
+        if: steps.steam_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/steamcmd
+            ~/.steam
+            ~/Steam
+          key: steamcmd-v3
+
+      # ===== start local Bot API server =====
+      - name: start local Bot API server
+        id: tba
+        run: |
+          mkdir -p "$HOME/tba-tmp" "$HOME/tba-db"
+          if [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ]; then
+            echo "api_id/api_hash secrets missing - local server skipped"
+            echo "active=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          "$HOME/tba-install/bin/telegram-bot-api" \
+            --api-id="$TG_API_ID" --api-hash="$TG_API_HASH" \
+            --http-ip=127.0.0.1 --http-port=8081 --local \
+            --temp-dir="$HOME/tba-tmp" --db-dir="$HOME/tba-db" \
+            > "$HOME/tba.log" 2>&1 &
+          echo $! > "$HOME/tba.pid"
+          code=000
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8081/ || echo 000)
+            [ "$code" != "000" ] && break
+            sleep 1
+          done
+          echo "http code: $code"
+          if [ "$code" = "000" ]; then
+            echo "local server failed to start:"
+            tail -40 "$HOME/tba.log" || true
+            echo "active=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: show local server log head
+        if: always()
+        run: head -20 "$HOME/tba.log" 2>/dev/null || true
+
+      # ===== run the bot =====
+      - name: run bot
+        env:
+          TG_API: ${{ steps.tba.outputs.active == 'true' && 'http://127.0.0.1:8081' || 'https://api.telegram.org' }}
+          MODE: ${{ github.event.inputs.mode || 'poll' }}
+          ITEM_ID: ${{ github.event.inputs.item_id || '105982362' }}
+        run: |
+          python3 -m pip install --quiet requests || python3 -m pip install --quiet --break-system-packages requests
+          python3 bot.py
+
+      - name: cleanup large files
+        if: always()
+        run: rm -rf /tmp/wk "$HOME/tba-src" || true
