@@ -94,22 +94,44 @@ def fetch(url):
     return r.text
 
 def workshop_info(item_id):
-    html = fetch(f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
-    appid = None
-    m = re.search(r'data-appid="(\d+)"', html) or re.search(r"steamcommunity\.com/app/(\d+)", html)
-    if m:
-        appid = int(m.group(1))
-    title = None
-    m = re.search(r'class="workshopItemTitle[^"]*"[^>]*>(.*?)</', html, re.S)
-    if m:
-        title = m.group(1).strip()
-    if not title:
-        m = re.search(r"<title>\s*Steam Workshop::\s*(.*?)\s*</title>", html, re.S)
-        if m:
-            title = m.group(1).strip()
-    if not appid:
-        raise RuntimeError("could not read appid from workshop page (blocked or item gone)")
-    return appid, (title or item_id)
+    #1) Steam Web API (keyless) - community HTML rate-limits datacenter IPs with429
+    try:
+        r = requests.post(
+            "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1",
+            data={"itemcount": 1, f"publishedfileids[0]": item_id},
+            headers={"User-Agent": UA}, timeout=30)
+        det = ((r.json().get("response") or {}).get("publishedfiledetails") or [])
+        if det and det[0].get("result") == 1 and det[0].get("consumer_app_id"):
+            log(f"webapi: app={det[0]['consumer_app_id']} title={det[0].get('title')!r}")
+            return int(det[0]["consumer_app_id"]), det[0].get("title") or item_id
+        log("webapi: no usable details:", str(det)[:200])
+    except Exception as e:
+        log("webapi failed:", str(e)[:150])
+    #2) community HTML with backoff
+    last = None
+    for i in range(4):
+        try:
+            html = fetch(f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
+            appid = None
+            m = re.search(r'data-appid="(\d+)"', html) or re.search(r"steamcommunity\.com/app/(\d+)", html)
+            if m:
+                appid = int(m.group(1))
+            title = None
+            m = re.search(r'class="workshopItemTitle[^"]*"[^>]*>(.*?)</', html, re.S)
+            if m:
+                title = m.group(1).strip()
+            if not title:
+                m = re.search(r"<title>\s*Steam Workshop::\s*(.*?)\s*</title>", html, re.S)
+                if m:
+                    title = m.group(1).strip()
+            if appid:
+                return appid, (title or item_id)
+            last = RuntimeError("no appid in page")
+        except Exception as e:
+            last = e
+            log(f"community attempt {i+1}: {str(e)[:130]}")
+            time.sleep(12 * (i + 1))
+    raise RuntimeError(f"could not resolve workshop item {item_id}: {last}")
 
 def steamcmd_download(appid, item_id):
     sc = os.path.expanduser("~/steamcmd/steamcmd.sh")
