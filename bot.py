@@ -209,9 +209,14 @@ def release_upload(item_id, title, zpath):
     size = os.path.getsize(zpath)
     if size > 2 * 1024 * 1024 * 1024:
         raise RuntimeError("zip >2GB - exceeds GitHub release asset limit")
+    size = os.path.getsize(zpath)
+    if size > 1500 * 1024 * 1024:
+        raise RuntimeError("zip too big for a single-shot upload (>1.5GB)")
     with open(zpath, "rb") as f:
-        st, asset = gh("POST", f"/repos/{REPO}/releases/{rid}/assets",
-                       raw=f, ctype="application/zip", params={"name": name})
+        blob = f.read()
+    st, asset = gh("POST", f"/repos/{REPO}/releases/{rid}/assets",
+                   raw=blob, ctype="application/zip", params={"name": name},
+                   base="https://uploads.github.com")
     if st != 201:
         raise RuntimeError(f"asset upload failed: {st} {str(asset)[:200]}")
     return asset["browser_download_url"]
